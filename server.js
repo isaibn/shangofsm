@@ -1,11 +1,28 @@
 // Shango Electrical - ConversationRelay server for Render
+//
+// Routes:
+//   GET /                       health check
+//   GET /twiml?name=&address=&phone=&issue=
+//   GET /transcript[?call=SID]  recent call transcripts
+//   GET /ws                     WebSocket where Twilio streams the call
+
 import http from "node:http";
 import { WebSocketServer } from "ws";
 
 const PORT = process.env.PORT || 8080;
-const VOICE = process.env.RELAY_VOICE || "Google.en-US-Neural2-F";
+const VOICE = process.env.RELAY_VOICE || "Google.en-US-Journey-F";
 const LLM_URL = process.env.LLM_URL || "https://api.openai.com/v1/chat/completions";
 const LLM_MODEL = process.env.LLM_MODEL || "gpt-4o-mini";
+
+// How long she waits after you stop talking before answering.
+// 600-5000 ms. Higher = more patient, lower = snappier.
+const SPEECH_TIMEOUT = process.env.SPEECH_TIMEOUT || "1500";
+// Merge fragments of one utterance that arrive close together.
+const DEBOUNCE_MS = Number(process.env.DEBOUNCE_MS || 800);
+
+const transcripts = new Map();
+const MAX_TURNS = 60;
+const MAX_CALLS = 50;
 
 const SYSTEM_PROMPT = (lead) => `You are Angel, an AI assistant calling on behalf of Shango Electrical, pronounced "SHAYN-goh". Shango is a licensed and insured electrical contractor in Houston, Texas, known as The People's Electrician.
 
@@ -74,10 +91,13 @@ const server = http.createServer((req, res) => {
     <ConversationRelay
       url="wss://${url.host}/ws"
       welcomeGreeting="${greeting}"
+      welcomeGreetingInterruptible="speech"
       voice="${VOICE}"
       language="en-US"
       transcriptionProvider="Deepgram"
-      interruptible="true"
+      interruptible="speech"
+      interruptSensitivity="0.4"
+      speechTimeout="${SPEECH_TIMEOUT}"
       dtmfDetection="true">${params}</ConversationRelay>
   </Connect>
 </Response>`;
@@ -87,9 +107,19 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (url.pathname === "/transcript") {
+    const call = url.searchParams.get("call");
+    const out = call
+      ? [transcripts.get(call)].filter(Boolean)
+      : [...transcripts.values()].slice(-5);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(out, null, 2));
+    return;
+  }
+
   if (url.pathname === "/") {
     res.writeHead(200, { "content-type": "text/plain" });
-    res.end("Shango relay is up. Use /twiml and /ws.");
+    res.end(`Shango relay is up. Calls stored: ${transcripts.size}.`);
     return;
   }
 
@@ -112,9 +142,68 @@ server.on("upgrade", (req, socket, head) => {
 
 wss.on("connection", (ws) => {
   let lead = {};
+  let callSid = "unknown";
   const history = [];
+  let buffer = "";
+  let timer = null;
+  let busy = false;
+  let queued = false;
 
-  ws.on("message", async (raw) => {
+  const rec = () => {
+    let t = transcripts.get(callSid);
+    if (!t) {
+      t = { callSid, startedAt: new Date().toISOString(), lead: {}, turns: [] };
+      transcripts.set(callSid, t);
+      if (transcripts.size > MAX_CALLS) {
+        const oldest = [...transcripts.keys()][0];
+        transcripts.delete(oldest);
+      }
+    }
+    return t;
+  };
+
+  const addTurn = (role, text) => {
+    const t = rec();
+    t.turns.push({ role, text, at: new Date().toISOString() });
+    if (t.turns.length > MAX_TURNS) t.turns.splice(0, t.turns.length - MAX_TURNS);
+    console.log(`[${callSid}] ${role}: ${text}`);
+  };
+
+  const flush = async () => {
+    if (busy) {
+      queued = true;
+      return;
+    }
+    const said = buffer.trim();
+    buffer = "";
+    if (!said) return;
+
+    busy = true;
+    history.push({ role: "user", content: said });
+    addTurn("lead", said);
+
+    let reply;
+    try {
+      reply = await askLLM(lead, history);
+    } catch (err) {
+      console.error("llm failed", err && err.message);
+      reply = "Sorry, I lost you for a second. Could you say that again?";
+    }
+
+    history.push({ role: "assistant", content: reply });
+    addTurn("angel", reply);
+    if (ws.readyState === 1) {
+      ws.send(JSON.stringify({ type: "text", token: reply, last: true }));
+    }
+    busy = false;
+
+    if (queued) {
+      queued = false;
+      await flush();
+    }
+  };
+
+  ws.on("message", (raw) => {
     let msg;
     try {
       msg = JSON.parse(raw.toString());
@@ -124,25 +213,21 @@ wss.on("connection", (ws) => {
 
     if (msg.type === "setup") {
       lead = msg.customParameters || {};
-      console.log("call setup", msg.callSid, "lead:", lead.name || "unknown");
+      callSid = msg.callSid || "unknown";
+      rec().lead = lead;
+      console.log("call setup", callSid, "lead:", lead.name || "unknown");
       return;
     }
 
     if (msg.type === "prompt") {
       const said = (msg.voicePrompt || "").trim();
       if (!said) return;
-      history.push({ role: "user", content: said });
-
-      let reply;
-      try {
-        reply = await askLLM(lead, history);
-      } catch (err) {
-        console.error("llm failed", err && err.message);
-        reply = "Sorry, I lost you for a second. Could you say that again?";
-      }
-
-      history.push({ role: "assistant", content: reply });
-      ws.send(JSON.stringify({ type: "text", token: reply, last: true }));
+      buffer = buffer ? `${buffer} ${said}` : said;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        flush();
+      }, DEBOUNCE_MS);
       return;
     }
 
@@ -152,7 +237,9 @@ wss.on("connection", (ws) => {
   });
 
   ws.on("close", () => {
-    console.log("call closed");
+    if (timer) clearTimeout(timer);
+    const t = transcripts.get(callSid);
+    console.log("call closed", callSid, "turns:", t ? t.turns.length : 0);
   });
 });
 
