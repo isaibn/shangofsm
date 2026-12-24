@@ -96,7 +96,6 @@ const server = http.createServer((req, res) => {
       language="en-US"
       transcriptionProvider="Deepgram"
       interruptible="speech"
-      interruptSensitivity="0.4"
       speechTimeout="${SPEECH_TIMEOUT}"
       dtmfDetection="true">${params}</ConversationRelay>
   </Connect>
